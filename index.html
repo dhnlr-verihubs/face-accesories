@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>YOLOv8 Mask Detection</title>
+        <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0"></script>
+        <style>
+            * {
+                margin: 0;
+                padding: 0;
+                box-sizing: border-box;
+            }
+            body {
+                font-family:
+                    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+                    sans-serif;
+                background: #0f0f0f;
+                color: #e0e0e0;
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                min-height: 100vh;
+                padding: 20px;
+            }
+            h1 {
+                font-size: 1.4rem;
+                font-weight: 600;
+                margin-bottom: 12px;
+                color: #fff;
+            }
+            #status {
+                font-size: 0.85rem;
+                margin-bottom: 12px;
+                padding: 6px 14px;
+                border-radius: 6px;
+                background: #1a1a2e;
+                border: 1px solid #333;
+            }
+            #status.error {
+                border-color: #e74c3c;
+                color: #e74c3c;
+            }
+            #status.ready {
+                border-color: #2ecc71;
+                color: #2ecc71;
+            }
+            #status.loading {
+                border-color: #f39c12;
+                color: #f39c12;
+            }
+            .container {
+                position: relative;
+                border-radius: 10px;
+                overflow: hidden;
+                box-shadow: 0 4px 24px rgba(0, 0, 0, 0.5);
+                border: 1px solid #2a2a2a;
+            }
+            #video {
+                display: block;
+                max-width: 640px;
+                width: 100%;
+            }
+            #canvas {
+                position: absolute;
+                top: 0;
+                left: 0;
+                width: 100%;
+                height: 100%;
+            }
+            #info {
+                margin-top: 12px;
+                font-size: 0.8rem;
+                color: #888;
+                text-align: center;
+            }
+        </style>
+    </head>
+    <body>
+        <h1>Mask Detection</h1>
+        <div id="status" class="loading">Loading model...</div>
+        <div class="container">
+            <video id="video" autoplay playsinline muted></video>
+            <canvas id="canvas"></canvas>
+        </div>
+        <div id="info"></div>
+
+        <script>
+            // Config
+            const MODEL_PATH = "./models/model.json";
+            const INPUT_SIZE = 320;
+            const CONF_THRESHOLD = 0.5;
+            const IOU_THRESHOLD = 0.45;
+            const NUM_CLASSES = 5;
+            const TOTAL_PREDICTIONS = 2100;
+
+            // Update these labels to match your model's training classes
+            const CLASS_LABELS = [
+                "Class 0 cap",
+                "Class 1 mask",
+                "Class 2 person",
+                "Class 3 scarf-kerchief",
+                "Class 4 sunglasses",
+            ];
+            const CLASS_COLORS = [
+                "#00e676",
+                "#ff1744",
+                "#ff9100",
+                "#ffea00",
+                "#2979ff",
+            ];
+
+            const video = document.getElementById("video");
+            const canvas = document.getElementById("canvas");
+            const ctx = canvas.getContext("2d");
+            const statusEl = document.getElementById("status");
+            const infoEl = document.getElementById("info");
+
+            let model = null;
+            let fps = 0,
+                frameCount = 0,
+                lastFpsTime = performance.now();
+
+            async function setupCamera() {
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: {
+                        facingMode: "user",
+                        width: { ideal: 640 },
+                        height: { ideal: 480 },
+                    },
+                    audio: false,
+                });
+                video.srcObject = stream;
+                return new Promise((resolve) => {
+                    video.onloadedmetadata = () => {
+                        video.play();
+                        resolve();
+                    };
+                });
+            }
+
+            async function loadModel() {
+                statusEl.textContent = "Loading model...";
+                statusEl.className = "loading";
+                model = await tf.loadGraphModel(MODEL_PATH);
+                statusEl.textContent = "Model loaded — detecting";
+                statusEl.className = "ready";
+                console.log(model);
+            }
+
+            function iou(a, b) {
+                const x1 = Math.max(a.x1, b.x1),
+                    y1 = Math.max(a.y1, b.y1);
+                const x2 = Math.min(a.x2, b.x2),
+                    y2 = Math.min(a.y2, b.y2);
+                const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+                if (inter === 0) return 0;
+                const aA = (a.x2 - a.x1) * (a.y2 - a.y1);
+                const aB = (b.x2 - b.x1) * (b.y2 - b.y1);
+                return inter / (aA + aB - inter);
+            }
+
+            function nms(boxes, threshold) {
+                boxes.sort((a, b) => b.conf - a.conf);
+                const kept = [];
+                while (boxes.length > 0) {
+                    const best = boxes.shift();
+                    kept.push(best);
+                    boxes = boxes.filter((b) => iou(best, b) < threshold);
+                }
+                return kept;
+            }
+
+            function decodeOutput(outputTensor) {
+                // Output shape: [1, 9, 2100] → transpose to [1, 2100, 9]
+                const transposed = tf.transpose(outputTensor, [0, 2, 1]);
+                const data = transposed.dataSync();
+                transposed.dispose();
+
+                const detections = [];
+                for (let i = 0; i < TOTAL_PREDICTIONS; i++) {
+                    const off = i * 9;
+                    const cx = data[off],
+                        cy = data[off + 1],
+                        w = data[off + 2],
+                        h = data[off + 3];
+
+                    let maxScore = 0,
+                        maxCls = 0;
+                    for (let c = 0; c < NUM_CLASSES; c++) {
+                        const s = data[off + 4 + c];
+                        if (s > maxScore) {
+                            maxScore = s;
+                            maxCls = c;
+                        }
+                    }
+
+                    if (maxScore < CONF_THRESHOLD) continue;
+
+                    detections.push({
+                        x1: cx - w / 2,
+                        y1: cy - h / 2,
+                        x2: cx + w / 2,
+                        y2: cy + h / 2,
+                        conf: maxScore,
+                        classIdx: maxCls,
+                    });
+                }
+                return detections;
+            }
+
+            function drawDetections(dets, vw, vh) {
+                canvas.width = vw;
+                canvas.height = vh;
+                ctx.clearRect(0, 0, vw, vh);
+                const sx = vw / INPUT_SIZE,
+                    sy = vh / INPUT_SIZE;
+
+                for (const d of dets) {
+                    const x1 = d.x1 * sx,
+                        y1 = d.y1 * sy;
+                    const x2 = d.x2 * sx,
+                        y2 = d.y2 * sy;
+                    const color = CLASS_COLORS[d.classIdx] || "#fff";
+                    const label = `${CLASS_LABELS[d.classIdx]} ${(d.conf * 100).toFixed(1)}%`;
+
+                    ctx.strokeStyle = color;
+                    ctx.lineWidth = 2;
+                    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+
+                    ctx.font = "bold 13px sans-serif";
+                    const tw = ctx.measureText(label).width + 8;
+                    ctx.globalAlpha = 0.85;
+                    ctx.fillStyle = color;
+                    ctx.fillRect(x1, y1 - 18, tw, 18);
+                    ctx.globalAlpha = 1;
+                    ctx.fillStyle = "#000";
+                    ctx.fillText(label, x1 + 4, y1 - 4);
+                }
+            }
+
+            async function detect() {
+                if (!model) return;
+
+                const input = tf.tidy(() =>
+                    tf.browser
+                        .fromPixels(video)
+                        .resizeBilinear([INPUT_SIZE, INPUT_SIZE])
+                        .toFloat()
+                        .div(255)
+                        .expandDims(0),
+                );
+
+                let output;
+                try {
+                    output = await model.executeAsync(input);
+                } catch (e) {
+                    console.error(e);
+                    input.dispose();
+                    requestAnimationFrame(detect);
+                    return;
+                }
+
+                const dets = decodeOutput(output);
+                input.dispose();
+                output.dispose();
+
+                // Per-class NMS
+                const byClass = {};
+                for (const d of dets) {
+                    (byClass[d.classIdx] = byClass[d.classIdx] || []).push(d);
+                }
+                let final = [];
+                for (const k of Object.keys(byClass)) {
+                    final = final.concat(nms(byClass[k], IOU_THRESHOLD));
+                }
+
+                drawDetections(final, video.videoWidth, video.videoHeight);
+                console.log(final, byClass);
+                frameCount++;
+                const now = performance.now();
+                if (now - lastFpsTime >= 1000) {
+                    fps = frameCount;
+                    frameCount = 0;
+                    lastFpsTime = now;
+                }
+                infoEl.textContent = `FPS: ${fps} | Detections: ${final.length}`;
+                const uniqueClassIdx = [
+                    ...new Set(
+                        final.map((item) => CLASS_LABELS[item.classIdx]),
+                    ),
+                ];
+
+                console.log(uniqueClassIdx, final);
+
+                requestAnimationFrame(detect);
+            }
+
+            async function init() {
+                try {
+                    await setupCamera();
+                    await loadModel();
+                    detect();
+                } catch (e) {
+                    console.error(e);
+                    statusEl.textContent = "Error: " + e.message;
+                    statusEl.className = "error";
+                }
+            }
+
+            init();
+        </script>
+    </body>
+</html>
